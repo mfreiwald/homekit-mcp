@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- `rename_accessory` also renames the service, whose name the Home app and Siri use. `list_accessories`
+  returns it as `visible_name`.
 - Bundle IDs `dev.freiwald.homekit-mcp`, `.statusbar` and `.tests`, because App IDs are unique across all Apple teams.
 - Runs as a menu-bar app: no Dock icon (`LSUIElement`), a menu-bar item (SF Symbol `homekit`)
   with live status, "Show Status Window", "Open Log" and "Restart Server". No window at launch;

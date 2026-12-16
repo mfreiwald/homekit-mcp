@@ -102,6 +102,7 @@ def read_state(client) -> dict:
             {
                 "uuid": item["uuid"],
                 "name": item["name"],
+                "visible_name": item["visible_name"],
                 "serial": item["serial_number"],
                 "room": item["room"],
                 "room_uuid": item["room_uuid"],
@@ -168,8 +169,8 @@ def build_plan(state: dict, ha: dict) -> dict:
     floors = list(dict.fromkeys(area["floor"] for area in ha["areas"] if area["floor"]))
 
     def diff(kind, item, wanted):
-        if nfc(item["name"]) != nfc(wanted):
-            plan["name_diffs"].append({"kind": kind, "uuid": item["uuid"], "homekit": item["name"], "ha": wanted})
+        if nfc(shown(item)) != nfc(wanted):
+            plan["name_diffs"].append({"kind": kind, "uuid": item["uuid"], "homekit": shown(item), "ha": wanted})
 
     for area in ha["areas"]:
         room = rooms.get(fold(area["name"]))
@@ -222,8 +223,13 @@ def build_plan(state: dict, ha: dict) -> dict:
     return plan
 
 
+def shown(item: dict) -> str:
+    """The name the Home app shows. HomeKit can keep another one for the accessory itself."""
+    return item.get("visible_name", item["name"])
+
+
 def rename_op(kind: str, item: dict, new_name: str) -> dict:
-    return {"op": f"rename_{kind}", "uuid": item["uuid"], "from": item["name"], "to": new_name}
+    return {"op": f"rename_{kind}", "uuid": item["uuid"], "from": shown(item), "to": new_name}
 
 
 def build_restore_plan(state: dict, snapshot: dict) -> dict:
@@ -238,8 +244,12 @@ def build_restore_plan(state: dict, snapshot: dict) -> dict:
         for uuid, item in saved[kind].items():
             if uuid not in current[kind]:
                 plan["missing"].append(f"{label} '{item['name']}' [{uuid}]")
-            elif current[kind][uuid]["name"] != item["name"] and not item.get("default_room"):
-                plan["ops"].append(rename_op(label, current[kind][uuid], item["name"]))
+            elif not item.get("default_room"):
+                now = current[kind][uuid]
+                # snapshots from before visible_name only know the accessory name
+                name = shown if "visible_name" in item else lambda entry: entry["name"]
+                if name(now) != name(item):
+                    plan["ops"].append(rename_op(label, now, name(item)))
 
     for uuid, zone in current["zones"].items():
         members = {room["uuid"]: room["name"] for room in zone["rooms"]}
@@ -272,7 +282,7 @@ def build_rename_plan(state: dict, names: dict) -> dict:
         matches = [a for a in state["accessories"] if key in (a["serial"], a["uuid"])]
         if len(matches) != 1:
             raise SyncError(f"'{key}' matches {len(matches)} accessories; expected exactly one.")
-        if matches[0]["name"] != new_name:
+        if {matches[0]["name"], shown(matches[0])} != {new_name}:
             plan["ops"].append(rename_op("accessory", matches[0], new_name))
     return plan
 
@@ -301,7 +311,7 @@ def is_done(state: dict, op: dict) -> bool:
         target = lookup(state, "rooms", op["to_uuid"], op["to"])
         return any(a["uuid"] == op["uuid"] and a["room_uuid"] == target for a in state["accessories"])
     items = state[{"rename_room": "rooms", "rename_zone": "zones", "rename_accessory": "accessories"}[kind]]
-    return any(item["uuid"] == op["uuid"] and item["name"] == op["to"] for item in items)
+    return any(item["uuid"] == op["uuid"] and {item["name"], shown(item)} == {op["to"]} for item in items)
 
 
 def stale_reason(state: dict, op: dict, plan: dict) -> str:
@@ -333,8 +343,8 @@ def stale_reason(state: dict, op: dict, plan: dict) -> str:
     elif kind.startswith("rename_"):
         items = state[{"room": "rooms", "zone": "zones", "accessory": "accessories"}[kind[7:]]]
         item = next((i for i in items if i["uuid"] == op["uuid"]), None)
-        if not item or item["name"] != op["from"]:
-            return f"name is now '{item['name']}'" if item else "item is gone"
+        if not item or shown(item) != op["from"]:
+            return f"name is now '{shown(item)}'" if item else "item is gone"
     return ""
 
 

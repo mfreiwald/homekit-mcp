@@ -412,13 +412,23 @@ class HTTPMCPServer: NSObject, HMHomeManagerDelegate {
     private func renameAccessory(_ accessoryKey: String, to newName: String, home homeKey: String?,
                                  completion: @escaping (ToolOutcome) -> Void) throws {
         let (_, accessory) = try resolveAccessory(accessoryKey, home: homeKey)
-        let old = accessory.name
-        if old == newName {
+        let service = namedService(of: accessory)
+        let old = service?.name ?? accessory.name
+        if old == newName, accessory.name == newName {
             completion(.success(["changed": false, "accessory": old]))
             return
         }
         log("WRITE rename_accessory [\(accessory.uniqueIdentifier)]: \(old) -> \(newName)")
-        perform({ done in accessory.updateName(newName, completionHandler: done) }, completion: completion) {
+        perform({ done in
+            let renameAccessory: () -> Void = {
+                if accessory.name == newName { return done(nil) }
+                accessory.updateName(newName, completionHandler: done)
+            }
+            guard let service, service.name != newName else { return renameAccessory() }
+            service.updateName(newName) { error in
+                if let error { done(error) } else { renameAccessory() }
+            }
+        }, completion: completion) {
             ["changed": true, "from": old, "to": newName, "uuid": accessory.uniqueIdentifier.uuidString]
         }
     }
@@ -628,8 +638,14 @@ class HTTPMCPServer: NSObject, HMHomeManagerDelegate {
             "serial_number": serial ?? "",
             "firmware": accessory.firmwareVersion ?? "",
             "reachable": accessory.isReachable,
-            "bridged": accessory.isBridged
+            "bridged": accessory.isBridged,
+            "visible_name": namedService(of: accessory)?.name ?? accessory.name
         ]
+    }
+
+    private func namedService(of accessory: HMAccessory) -> HMService? {
+        let services = accessory.services.filter(\.isUserInteractive)
+        return AccessoryNaming.indexOfNamedService(types: services.map(\.serviceType)).map { services[$0] }
     }
 
     /// HAP Serial Number characteristic (0x30). `HMCharacteristicTypeSerialNumber` is deprecated but the

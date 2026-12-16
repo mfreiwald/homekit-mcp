@@ -58,7 +58,8 @@ public enum ToolCatalog {
         [
             "name": "rename_accessory",
             "title": "Rename accessory",
-            "description": "Rename an accessory in Apple Home (does not change Home Assistant). `accessory` must "
+            "description": "Rename an accessory in Apple Home, including the service name that the Home app and "
+                + "Siri use (does not change Home Assistant). `accessory` must "
                 + "exactly match a UUID, serial_number or full name.",
             "inputSchema": schema([
                 "accessory": ["type": "string", "description": "Accessory UUID, serial_number or exact name."],

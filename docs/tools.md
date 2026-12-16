@@ -28,9 +28,9 @@ without calling HomeKit.
 |---|---|---|
 | `list_homes` | — | `[{name, uuid, rooms, accessories}]` |
 | `list_rooms` | `home?` | `[{home, name, uuid, default_room, accessories}]` |
-| `list_accessories` | `home?`, `room?`, `query?` | `[{home, name, uuid, room, room_uuid, category, manufacturer, model, serial_number, firmware, reachable, bridged}]`. `query` is a case-insensitive substring over name, serial_number and room |
+| `list_accessories` | `home?`, `room?`, `query?` | `[{home, name, uuid, room, room_uuid, category, manufacturer, model, serial_number, firmware, reachable, bridged, visible_name}]`. `visible_name` is what the Home app and Siri use. `query` is a case-insensitive substring over name, serial_number and room |
 | `set_accessory_room` | `accessory`, `room`, `home?` | `{changed, accessory, from, to}` |
-| `rename_accessory` | `accessory`, `new_name`, `home?` | `{changed, from, to, uuid}`. Changes the Apple Home name only |
+| `rename_accessory` | `accessory`, `new_name`, `home?` | `{changed, from, to, uuid}`. Changes the Apple Home name only: the accessory and, if it has exactly one service besides the battery, that service too. An accessory with several services (power strip) keeps its service names |
 | `rename_room` | `room`, `new_name`, `home?` | `{changed, from, to, uuid}` |
 | `add_room` | `name`, `home?` | `{changed, room, uuid}`. Returns the existing room if the name already exists |
 | `list_zones` | `home?` | `[{home, name, uuid, rooms: [{name, uuid}]}]` |

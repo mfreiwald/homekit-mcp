@@ -30,7 +30,7 @@ at the first error. Running the same plan again resumes it. Everything is addres
 
 To go back, `restore --snapshot FILE` writes a plan for `apply`. Rooms and zones created since then
 stay, because nothing is ever deleted. `rename-plan --names FILE` plans accessory renames from
-`{"light.studio": "New name"}`.
+`{"light.studio": "New name"}`. Names are compared by what the Home app shows (`visible_name`).
 
 ## What is only reported
 

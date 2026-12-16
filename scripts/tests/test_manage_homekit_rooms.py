@@ -25,6 +25,7 @@ class FakeHome:
             "a-5": ("Weg", "light.gone", "r-default"),
             "a-6": ("Skript", "script.hello", "r-default"),
         }
+        self.shown = {}  # visible name, where it differs from the accessory name
         self.writes = []
         self.fail_on = None
 
@@ -40,7 +41,8 @@ class FakeHome:
             ]
         if tool == "list_accessories":
             return [
-                {"uuid": u, "name": n, "serial_number": s, "room_uuid": r, "room": self.rooms[r]}
+                {"uuid": u, "name": n, "serial_number": s, "room_uuid": r, "room": self.rooms[r],
+                 "visible_name": self.shown.get(u, n)}
                 for u, (n, s, r) in self.accessories.items()
             ]
         if tool == self.fail_on:
@@ -60,6 +62,7 @@ class FakeHome:
         elif tool == "rename_accessory":
             _, serial, room = self.accessories[args["accessory"]]
             self.accessories[args["accessory"]] = (args["new_name"], serial, room)
+            self.shown.pop(args["accessory"], None)
         elif tool == "rename_room":
             self.rooms[args["room"]] = args["new_name"]
         elif tool == "rename_zone":
@@ -254,6 +257,30 @@ class RenamePlanTests(unittest.TestCase):
             sync.read_state(home), {"light.studio": "Deckenlampe", "cover.lab": "Markise"}
         )
         self.assertEqual([(op["uuid"], op["from"], op["to"]) for op in plan["ops"]], [("a-1", "Lampe", "Deckenlampe")])
+
+    def test_accessory_whose_visible_name_lags_behind_is_renamed(self):
+        home = FakeHome()
+        home.shown["a-1"] = "Altes Licht"
+        plan = sync.build_rename_plan(sync.read_state(home), {"light.studio": "Lampe"})
+        self.assertEqual([(op["from"], op["to"]) for op in plan["ops"]], [("Altes Licht", "Lampe")])
+        self.assertTrue(sync.verify(sync.read_state(home), plan))
+        with tempfile.TemporaryDirectory() as tmp:
+            sync.apply_plan(home, plan, Path(tmp))
+        self.assertEqual(sync.verify(sync.read_state(home), plan), [])
+
+    def test_restore_uses_visible_names_and_accepts_older_snapshots(self):
+        home = FakeHome()
+        home.shown["a-2"] = "Schatten"
+        new = sync.read_state(home)
+        old = json.loads(json.dumps(new))
+        for item in old["accessories"]:
+            del item["visible_name"]
+        self.assertEqual(sync.build_restore_plan(new, new)["ops"], [])
+        self.assertEqual(sync.build_restore_plan(new, old)["ops"], [])
+        home.call("rename_accessory", accessory="a-2", new_name="Neu")
+        now = sync.read_state(home)
+        self.assertEqual([op["to"] for op in sync.build_restore_plan(now, new)["ops"]], ["Schatten"])
+        self.assertEqual([op["to"] for op in sync.build_restore_plan(now, old)["ops"]], ["Markise"])
 
     def test_unknown_serial_is_refused(self):
         with self.assertRaises(sync.SyncError):
