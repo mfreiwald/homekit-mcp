@@ -77,6 +77,9 @@ class HTTPMCPServer: NSObject, HMHomeManagerDelegate {
                     if error == nil, let value = characteristic.value as? String, !value.isEmpty {
                         self.serialCache[accessory.uniqueIdentifier] = value
                         read += 1
+                    } else {
+                        let reason = error.map { "\($0)" } ?? "empty value"
+                        self.log("Serial number of [\(accessory.uniqueIdentifier)] not read: \(reason)")
                     }
                     if pending == 0 {
                         self.log("Serial numbers: \(read) of \(accessories.count) accessories "
