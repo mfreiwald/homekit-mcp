@@ -21,13 +21,14 @@ config is `.codex/config.toml` (no secrets). Claude's tool allow-list lives in
 
 ## Scope rules
 
-- **Organisation only.** Tools may list homes/rooms/accessories and change rooms, room
-  assignments and names. Do **not** add tools that read or write accessory characteristics
+- **Organisation only.** Tools may list homes/rooms/zones/accessories, create rooms and zones,
+  and change room assignments, zone membership and names. Do **not** add tools that read or write accessory characteristics
   (power, brightness, locks, garage doors, thermostats, alarms, scenes, automations). Device
   control belongs to Home Assistant, which already bridges these accessories; duplicating it here
   would give agents an unaudited second path to locks and alarms.
-- **No destructive tools** (removing rooms, accessories, homes, users) without an explicit design
+- **No destructive tools** (deleting rooms, zones, accessories, homes, users) without an explicit design
   decision recorded in `docs/`.
+- **Zones.** `remove_room_from_zone` only ends a membership. There is no tool to delete a zone or room.
 - **Exact matching for writes.** Write tools resolve targets by UUID, serial number or exact
   (case-insensitive) name and refuse ambiguous matches. Never reintroduce substring matching for
   writes.
@@ -38,13 +39,14 @@ config is `.codex/config.toml` (no secrets). Claude's tool allow-list lives in
 
 | Path | Purpose |
 |---|---|
-| `HomeKitSync/HTTPMCPServer.swift` | HTTP listener, MCP JSON-RPC (Streamable HTTP, JSON responses), tools, HomeKit calls |
+| `HomeKitSync/HTTPMCPServer.swift` | HTTP listener, MCP JSON-RPC (Streamable HTTP, JSON responses), HomeKit calls |
 | `HomeKitSync/MCPApp.swift` | SwiftUI shell: owns the server, loads the menu-bar plug-in, status window |
 | `StatusBarPlugin/StatusBarController.swift` | AppKit plug-in (`Contents/PlugIns/StatusBarPlugin.bundle`): menu-bar item, hides the launch window, keeps the app alive with no windows |
 | `Shared/StatusBarBridge.swift` | `@objc` protocols between the app and the plug-in, compiled into both targets |
 | `HomeKitSync/MCPServer.swift`, `HomeKitManager.swift` | Upstream leftovers (shared models used by tests; unused stdio server) |
 | `HomeKitSync/HomeKitSync.entitlements` | `com.apple.developer.homekit` |
-| `Sources/`, `Tests/` | Upstream SwiftPM core + tests (`swift test`, no HomeKit needed) |
+| `Sources/HomeKitMCPCore/` | SwiftPM core linked into the app: exact matching, zone rules, argument validation, tool catalog, HTTP parsing and `Origin`/`Host` guard. Put new rules here, not in the app target |
+| `Tests/` | Core tests (`swift test`, no HomeKit needed) |
 | `scripts/homekitctl.py` | Stdlib-only CLI over the HTTP endpoint |
 | `scripts/manage_homekit_rooms.py` | Plan/apply Apple Home rooms from Home Assistant areas (needs `hass-cli`) |
 | `deploy/install.sh` | Build, sign, install to `~/Applications`, (re)start the LaunchAgent |

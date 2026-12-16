@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   closing the status window no longer quits the app.
 
 ### Added
+- Zone tools: `list_zones`, `add_zone`, `rename_zone`, `add_room_to_zone`, `remove_room_from_zone`,
+  also in `homekitctl.py`. `list_accessories` returns `room_uuid`.
+- `HomeKitMCPCore` is linked into the app and now holds matching, validation, tool catalog and the HTTP guard.
 - `StatusBarPlugin` target: an AppKit bundle embedded in `Contents/PlugIns` that provides the
   menu-bar item, since Mac Catalyst cannot use `NSStatusItem`. Interface in `Shared/StatusBarBridge.swift`.
 

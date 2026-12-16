@@ -23,7 +23,7 @@ def post_json(base_url: str, path: str, body: dict) -> dict:
     )
 
     try:
-        with urllib.request.urlopen(request) as response:
+        with urllib.request.urlopen(request, timeout=30) as response:
             payload = response.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         message = exc.read().decode("utf-8", errors="replace")
@@ -150,6 +150,27 @@ def build_parser() -> argparse.ArgumentParser:
     add_room.add_argument("name")
     add_room.add_argument("--home")
 
+    zones = subparsers.add_parser("zones", help="List HomeKit zones and their rooms.")
+    zones.add_argument("--home")
+
+    add_zone = subparsers.add_parser("add-zone", help="Create a zone.")
+    add_zone.add_argument("name")
+    add_zone.add_argument("--home")
+
+    rename_zone = subparsers.add_parser("rename-zone", help="Rename a zone.")
+    rename_zone.add_argument("zone")
+    rename_zone.add_argument("new_name")
+    rename_zone.add_argument("--home")
+
+    for name, summary in (
+        ("add-room-to-zone", "Add a room to a zone."),
+        ("remove-room-from-zone", "Take a room out of a zone (deletes neither)."),
+    ):
+        membership = subparsers.add_parser(name, help=summary)
+        membership.add_argument("room")
+        membership.add_argument("zone")
+        membership.add_argument("--home")
+
     call = subparsers.add_parser("call", help="Call any tool with key=value arguments.")
     call.add_argument("tool_name")
     call.add_argument("params", nargs="*")
@@ -194,6 +215,18 @@ def main() -> None:
         )
     elif args.command == "add-room":
         payload = call_tool(args.server, "add_room", opt(name=args.name, home=args.home))
+    elif args.command == "zones":
+        payload = call_tool(args.server, "list_zones", opt(home=args.home))
+    elif args.command == "add-zone":
+        payload = call_tool(args.server, "add_zone", opt(name=args.name, home=args.home))
+    elif args.command == "rename-zone":
+        payload = call_tool(
+            args.server, "rename_zone", opt(zone=args.zone, new_name=args.new_name, home=args.home)
+        )
+    elif args.command in ("add-room-to-zone", "remove-room-from-zone"):
+        payload = call_tool(
+            args.server, args.command.replace("-", "_"), opt(room=args.room, zone=args.zone, home=args.home)
+        )
     elif args.command == "call":
         payload = call_tool(args.server, args.tool_name, parse_key_values(args.params))
     else:

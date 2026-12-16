@@ -1,4 +1,5 @@
 import HomeKit
+import HomeKitMCPCore
 import SwiftUI
 import UIKit
 

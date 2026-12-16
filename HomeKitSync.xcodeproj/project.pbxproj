@@ -17,6 +17,7 @@
 		D12345678901234567890149 /* HTTPMCPServerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12345678901234567890150 /* HTTPMCPServerTests.swift */; };
 		D12345678901234567890151 /* HomeKitManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12345678901234567890152 /* HomeKitManager.swift */; };
 		D12345678901234567890164 /* CITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12345678901234567890165 /* CITests.swift */; };
+		A10000000000000000000020 /* HomeKitMCPCore in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000022 /* HomeKitMCPCore */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -78,6 +79,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A10000000000000000000020 /* HomeKitMCPCore in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -168,6 +170,9 @@
 				A10000000000000000000013 /* PBXTargetDependency */,
 			);
 			name = HomeKitSync;
+			packageProductDependencies = (
+				A10000000000000000000022 /* HomeKitMCPCore */,
+			);
 			productName = HomeKitSync;
 			productReference = D12345678901234567890126 /* HomeKitMCP.app */;
 			productType = "com.apple.product-type.application";
@@ -237,6 +242,9 @@
 				Base,
 			);
 			mainGroup = D12345678901234567890129;
+			packageReferences = (
+				A10000000000000000000021 /* XCLocalSwiftPackageReference "." */,
+			);
 			productRefGroup = D12345678901234567890131 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
@@ -613,6 +621,20 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		A10000000000000000000021 /* XCLocalSwiftPackageReference "." */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = .;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A10000000000000000000022 /* HomeKitMCPCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = HomeKitMCPCore;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = D12345678901234567890135 /* Project object */;
 }

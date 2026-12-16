@@ -32,6 +32,9 @@ entitlement**, running in the logged-in user's session. A plain CLI or daemon ca
 | `rename_accessory` | Rename an accessory in Apple Home |
 | `rename_room` | Rename a room |
 | `add_room` | Create a room |
+| `list_zones` | Zones with the rooms they contain |
+| `add_zone` / `rename_zone` | Create or rename a zone |
+| `add_room_to_zone` / `remove_room_from_zone` | Change which rooms a zone contains |
 
 Full reference: [docs/tools.md](docs/tools.md).
 
@@ -55,7 +58,8 @@ and troubleshooting: [docs/operations.md](docs/operations.md).
 ## CLI and room sync
 
 - `scripts/homekitctl.py`: standard-library CLI over the HTTP endpoint
-  (`homes`, `rooms`, `accessories`, `move`, `rename-accessory`, `rename-room`, `add-room`, `call`).
+  (`homes`, `rooms`, `accessories`, `move`, `rename-accessory`, `rename-room`, `add-room`, `zones`, `add-zone`,
+  `rename-zone`, `add-room-to-zone`, `remove-room-from-zone`, `call`).
 - `scripts/manage_homekit_rooms.py`: upstream's plan/apply tool that sets Apple Home rooms from
   Home Assistant areas, matching on the serial number (= HA entity_id). It needs `hass-cli` with
   `HASS_SERVER` and `HASS_TOKEN`, and `homekitctl` on `PATH`. It writes CSV plans and snapshots

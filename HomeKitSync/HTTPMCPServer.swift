@@ -1,11 +1,13 @@
 import Foundation
 import HomeKit
+import HomeKitMCPCore
 import Network
 
 /// Loopback-only MCP server (Streamable HTTP, JSON responses) over the HomeKit framework.
 ///
-/// This fork deliberately exposes **organisation** tools only: list homes, rooms and
-/// accessories; move accessories between rooms; rename accessories and rooms; add rooms.
+/// This fork deliberately exposes **organisation** tools only: list homes, rooms, zones
+/// and accessories; move accessories between rooms and rooms between zones; rename accessories,
+/// rooms and zones; add rooms and zones.
 /// It has no tools that read or write accessory characteristics (power, locks, doors,
 /// thermostats). Device control belongs to Home Assistant.
 ///
@@ -169,13 +171,8 @@ class HTTPMCPServer: NSObject, HMHomeManagerDelegate {
     // MARK: - HTTP routing
 
     private func route(_ request: HTTPRequest, on connection: NWConnection) {
-        if request.headers["origin"] != nil {
-            log("Rejected \(request.method) \(request.path): Origin header present")
-            sendPlain(connection, status: 403, message: "Forbidden")
-            return
-        }
-        if let host = request.headers["host"], !isLoopbackHost(host) {
-            log("Rejected \(request.method) \(request.path): Host \(host)")
+        if let reason = request.rejectionReason {
+            log("Rejected \(request.method) \(request.path): \(reason)")
             sendPlain(connection, status: 403, message: "Forbidden")
             return
         }
@@ -193,16 +190,6 @@ class HTTPMCPServer: NSObject, HMHomeManagerDelegate {
         default:
             sendPlain(connection, status: 404, message: "Not Found")
         }
-    }
-
-    private func isLoopbackHost(_ hostHeader: String) -> Bool {
-        var host = hostHeader.lowercased()
-        if host.hasPrefix("[") {
-            host = String(host.dropFirst().prefix { $0 != "]" })
-        } else if let colon = host.lastIndex(of: ":") {
-            host = String(host[..<colon])
-        }
-        return ["127.0.0.1", "localhost", "::1"].contains(host)
     }
 
     /// Short human-readable status for the menu-bar item.
@@ -293,11 +280,11 @@ class HTTPMCPServer: NSObject, HMHomeManagerDelegate {
 
     static let instructions = """
         Apple Home (HomeKit) organisation tools for this household. Use them to read and \
-        fix rooms and names in the Apple Home app; they cannot switch, lock or unlock \
+        fix rooms, zones and names in the Apple Home app; they cannot switch, lock or unlock \
         anything (use Home Assistant for device control). Accessories bridged from Home \
         Assistant report their HA entity_id as serial_number, so you can address them by \
         entity_id. Write tools need an exact match (UUID, serial_number or full name); \
-        call list_accessories / list_rooms first.
+        call list_accessories / list_rooms / list_zones first.
         """
 
     // MARK: - Tools
@@ -333,6 +320,23 @@ class HTTPMCPServer: NSObject, HMHomeManagerDelegate {
             case "add_room":
                 let roomName = try args.requiredName("name")
                 try addRoom(named: roomName, home: args.string("home"), completion: completion)
+            case "list_zones":
+                completion(.success(try listZones(home: args.string("home"))))
+            case "add_zone":
+                let zoneName = try args.requiredName("name")
+                try addZone(named: zoneName, home: args.string("home"), completion: completion)
+            case "rename_zone":
+                let zoneKey = try args.required("zone")
+                let newName = try args.requiredName("new_name")
+                try renameZone(zoneKey, to: newName, home: args.string("home"), completion: completion)
+            case "add_room_to_zone":
+                let roomKey = try args.required("room")
+                let zoneKey = try args.required("zone")
+                try addRoom(roomKey, toZone: zoneKey, home: args.string("home"), completion: completion)
+            case "remove_room_from_zone":
+                let roomKey = try args.required("room")
+                let zoneKey = try args.required("zone")
+                try removeRoom(roomKey, fromZone: zoneKey, home: args.string("home"), completion: completion)
             default:
                 completion(.failure("Unknown tool: \(name)"))
             }
@@ -434,7 +438,7 @@ class HTTPMCPServer: NSObject, HMHomeManagerDelegate {
     private func addRoom(named name: String, home homeKey: String?,
                          completion: @escaping (ToolOutcome) -> Void) throws {
         let home = try singleHome(homeKey)
-        if let existing = home.rooms.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+        if let existing = try ExactMatch.existing(named: name, in: home.rooms, kind: "room", candidate: candidate) {
             completion(.success(["changed": false, "room": existing.name, "uuid": existing.uniqueIdentifier.uuidString]))
             return
         }
@@ -447,6 +451,90 @@ class HTTPMCPServer: NSObject, HMHomeManagerDelegate {
             }
         }, completion: completion) {
             ["changed": true, "room": name, "uuid": created?.uniqueIdentifier.uuidString ?? ""]
+        }
+    }
+
+    // MARK: - Zones
+
+    private func listZones(home homeKey: String?) throws -> Any {
+        try homes(matching: homeKey).flatMap { home in
+            home.zones.map { zone in
+                [
+                    "home": home.name,
+                    "name": zone.name,
+                    "uuid": zone.uniqueIdentifier.uuidString,
+                    "rooms": zone.rooms.map { ["name": $0.name, "uuid": $0.uniqueIdentifier.uuidString] }
+                ] as [String: Any]
+            }
+        }
+    }
+
+    private func addZone(named name: String, home homeKey: String?,
+                         completion: @escaping (ToolOutcome) -> Void) throws {
+        let home = try singleHome(homeKey)
+        if let existing = try ExactMatch.existing(named: name, in: home.zones, kind: "zone", candidate: candidate) {
+            let uuid = existing.uniqueIdentifier.uuidString
+            completion(.success(["changed": false, "zone": existing.name, "uuid": uuid]))
+            return
+        }
+        log("WRITE add_zone \(name) in \(home.name)")
+        var created: HMZone?
+        perform({ done in
+            home.addZone(withName: name) { zone, error in
+                created = zone
+                done(error)
+            }
+        }, completion: completion) {
+            ["changed": true, "zone": name, "uuid": created?.uniqueIdentifier.uuidString ?? ""]
+        }
+    }
+
+    private func renameZone(_ zoneKey: String, to newName: String, home homeKey: String?,
+                            completion: @escaping (ToolOutcome) -> Void) throws {
+        let zone = try resolveZone(zoneKey, in: try singleHome(homeKey))
+        let old = zone.name
+        if old == newName {
+            completion(.success(["changed": false, "zone": old]))
+            return
+        }
+        log("WRITE rename_zone [\(zone.uniqueIdentifier)]: \(old) -> \(newName)")
+        perform({ done in zone.updateName(newName, completionHandler: done) }, completion: completion) {
+            ["changed": true, "from": old, "to": newName, "uuid": zone.uniqueIdentifier.uuidString]
+        }
+    }
+
+    private func addRoom(_ roomKey: String, toZone zoneKey: String, home homeKey: String?,
+                         completion: @escaping (ToolOutcome) -> Void) throws {
+        let home = try singleHome(homeKey)
+        let room = try resolveRoom(roomKey, in: home)
+        let zone = try resolveZone(zoneKey, in: home)
+        let result: [String: Any] = ["room": room.name, "zone": zone.name]
+        guard try ZoneRules.needsAdd(room: room.uniqueIdentifier, members: zone.rooms.map(\.uniqueIdentifier),
+                                     defaultRoom: home.roomForEntireHome().uniqueIdentifier) else {
+            completion(.success(result.merging(["changed": false]) { $1 }))
+            return
+        }
+        log("WRITE add_room_to_zone \(room.name) [\(room.uniqueIdentifier)] "
+            + "-> \(zone.name) [\(zone.uniqueIdentifier)]")
+        perform({ done in zone.addRoom(room, completionHandler: done) }, completion: completion) {
+            result.merging(["changed": true]) { $1 }
+        }
+    }
+
+    private func removeRoom(_ roomKey: String, fromZone zoneKey: String, home homeKey: String?,
+                            completion: @escaping (ToolOutcome) -> Void) throws {
+        let home = try singleHome(homeKey)
+        let room = try resolveRoom(roomKey, in: home)
+        let zone = try resolveZone(zoneKey, in: home)
+        let result: [String: Any] = ["room": room.name, "zone": zone.name]
+        guard ZoneRules.needsRemove(room: room.uniqueIdentifier, members: zone.rooms.map(\.uniqueIdentifier)) else {
+            completion(.success(result.merging(["changed": false]) { $1 }))
+            return
+        }
+        log("WRITE remove_room_from_zone \(room.name) [\(room.uniqueIdentifier)] "
+            + "from \(zone.name) [\(zone.uniqueIdentifier)]")
+        perform({ done in zone.removeRoom(room, completionHandler: done) }, completion: completion) {
+            result.merging(["changed": true]) { $1 }
         }
     }
 
@@ -493,45 +581,33 @@ class HTTPMCPServer: NSObject, HMHomeManagerDelegate {
     }
 
     private func resolveHome(_ key: String) throws -> HMHome {
-        let matches = homeManager.homes.filter {
-            $0.uniqueIdentifier.uuidString.caseInsensitiveCompare(key) == .orderedSame
-                || $0.name.caseInsensitiveCompare(key) == .orderedSame
+        try ExactMatch.resolve(key, in: homeManager.homes, kind: "home") {
+            Candidate(uuid: $0.uniqueIdentifier, name: $0.name)
         }
-        return try unique(matches, kind: "home", key: key) { $0.name }
     }
 
     private func resolveRoom(_ key: String, in home: HMHome) throws -> HMRoom {
-        let rooms = [home.roomForEntireHome()] + home.rooms
-        let matches = rooms.filter {
-            $0.uniqueIdentifier.uuidString.caseInsensitiveCompare(key) == .orderedSame
-                || $0.name.caseInsensitiveCompare(key) == .orderedSame
-        }
-        return try unique(matches, kind: "room", key: key) { $0.name }
+        try ExactMatch.resolve(key, in: [home.roomForEntireHome()] + home.rooms, kind: "room", candidate: candidate)
+    }
+
+    private func resolveZone(_ key: String, in home: HMHome) throws -> HMZone {
+        try ExactMatch.resolve(key, in: home.zones, kind: "zone", candidate: candidate)
     }
 
     private func resolveAccessory(_ key: String, home homeKey: String?) throws -> (HMHome, HMAccessory) {
-        var matches: [(HMHome, HMAccessory)] = []
-        for home in try homes(matching: homeKey) {
-            for accessory in home.accessories {
-                let byUUID = accessory.uniqueIdentifier.uuidString.caseInsensitiveCompare(key) == .orderedSame
-                let bySerial = serialNumber(of: accessory) == key
-                let byName = accessory.name.caseInsensitiveCompare(key) == .orderedSame
-                if byUUID || bySerial || byName { matches.append((home, accessory)) }
-            }
-        }
-        return try unique(matches, kind: "accessory", key: key) {
-            "\($0.1.name) [\($0.1.uniqueIdentifier.uuidString)] in \($0.1.room?.name ?? "(none)")"
+        let all = try homes(matching: homeKey).flatMap { home in home.accessories.map { (home, $0) } }
+        return try ExactMatch.resolve(key, in: all, kind: "accessory") { _, accessory in
+            Candidate(uuid: accessory.uniqueIdentifier, name: accessory.name,
+                      serial: serialNumber(of: accessory), detail: accessory.room?.name ?? "(none)")
         }
     }
 
-    private func unique<T>(_ matches: [T], kind: String, key: String, label: (T) -> String) throws -> T {
-        if matches.count == 1, let match = matches.first { return match }
-        if matches.isEmpty {
-            throw ToolError("No \(kind) matches '\(key)' exactly (UUID, name"
-                + (kind == "accessory" ? " or serial_number" : "") + "). List them first.")
-        }
-        throw ToolError("'\(key)' matches \(matches.count) \(kind)s; use a UUID: "
-            + matches.map(label).joined(separator: "; "))
+    private func candidate(_ room: HMRoom) -> Candidate {
+        Candidate(uuid: room.uniqueIdentifier, name: room.name)
+    }
+
+    private func candidate(_ zone: HMZone) -> Candidate {
+        Candidate(uuid: zone.uniqueIdentifier, name: zone.name)
     }
 
     // MARK: - Description helpers
@@ -542,6 +618,7 @@ class HTTPMCPServer: NSObject, HMHomeManagerDelegate {
             "name": accessory.name,
             "uuid": accessory.uniqueIdentifier.uuidString,
             "room": accessory.room?.name ?? "(none)",
+            "room_uuid": accessory.room?.uniqueIdentifier.uuidString ?? "",
             "category": accessory.category.localizedDescription,
             "manufacturer": accessory.manufacturer ?? "",
             "model": accessory.model ?? "",
@@ -616,198 +693,4 @@ class HTTPMCPServer: NSObject, HMHomeManagerDelegate {
 struct RPCFailure: Error {
     let code: Int
     let message: String
-}
-
-struct ToolError: Error {
-    let message: String
-    init(_ message: String) { self.message = message }
-}
-
-enum ToolOutcome {
-    case success(Any)
-    case failure(String)
-
-    var mcpResult: [String: Any] {
-        switch self {
-        case .success(let value):
-            let text = (try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]))
-                .flatMap { String(data: $0, encoding: .utf8) } ?? "\(value)"
-            var result: [String: Any] = ["content": [["type": "text", "text": text]], "isError": false]
-            if let object = value as? [String: Any] {
-                result["structuredContent"] = object
-            } else if let array = value as? [Any] {
-                result["structuredContent"] = ["items": array]
-            }
-            return result
-        case .failure(let message):
-            return ["content": [["type": "text", "text": message]], "isError": true]
-        }
-    }
-}
-
-struct ToolArguments {
-    private let values: [String: Any]
-    init(_ values: [String: Any]) { self.values = values }
-
-    func string(_ key: String) -> String? {
-        guard let value = values[key] as? String else { return nil }
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    func required(_ key: String) throws -> String {
-        guard let value = string(key) else { throw ToolError("Missing required argument `\(key)`") }
-        return value
-    }
-
-    func requiredName(_ key: String) throws -> String {
-        let value = try required(key)
-        guard value.count <= 64 else { throw ToolError("`\(key)` is longer than 64 characters") }
-        return value
-    }
-}
-
-struct HTTPRequest {
-    let method: String
-    let path: String
-    let headers: [String: String]
-    let body: Data
-
-    enum ParseResult {
-        case complete(HTTPRequest)
-        case incomplete
-        case invalid
-    }
-
-    static func parse(_ data: Data) -> ParseResult {
-        let separator = Data("\r\n\r\n".utf8)
-        guard let headerEnd = data.range(of: separator) else { return .incomplete }
-        guard let head = String(data: data[..<headerEnd.lowerBound], encoding: .utf8) else { return .invalid }
-        var lines = head.components(separatedBy: "\r\n")
-        let requestLine = lines.removeFirst().components(separatedBy: " ")
-        guard requestLine.count >= 2 else { return .invalid }
-
-        var headers: [String: String] = [:]
-        for line in lines {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-            headers[name] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-        }
-        if headers["transfer-encoding"] != nil { return .invalid }
-
-        let length = Int(headers["content-length"] ?? "0") ?? -1
-        guard length >= 0 else { return .invalid }
-        let bodyStart = headerEnd.upperBound
-        guard data.count - bodyStart >= length else { return .incomplete }
-        let body = data.subdata(in: bodyStart..<(bodyStart + length))
-
-        let path = requestLine[1].components(separatedBy: "?").first ?? requestLine[1]
-        return .complete(HTTPRequest(method: requestLine[0], path: path, headers: headers, body: body))
-    }
-
-    static func reason(for status: Int) -> String {
-        switch status {
-        case 200: return "OK"
-        case 202: return "Accepted"
-        case 400: return "Bad Request"
-        case 403: return "Forbidden"
-        case 404: return "Not Found"
-        case 405: return "Method Not Allowed"
-        case 413: return "Payload Too Large"
-        default: return "Error"
-        }
-    }
-}
-
-// MARK: - Tool catalog
-
-enum ToolCatalog {
-    private static func schema(_ properties: [String: [String: Any]], required: [String] = []) -> [String: Any] {
-        ["type": "object", "properties": properties, "required": required, "additionalProperties": false]
-    }
-
-    private static let homeProperty: [String: Any] = [
-        "type": "string",
-        "description": "Home name or UUID. Optional when only one home exists."
-    ]
-
-    private static let readOnly: [String: Any] = ["readOnlyHint": true, "openWorldHint": false]
-    private static let idempotentWrite: [String: Any] = [
-        "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false
-    ]
-
-    static let tools: [[String: Any]] = [
-        [
-            "name": "list_homes",
-            "title": "List homes",
-            "description": "List the Apple Home homes this Mac's Apple ID can see, with room and accessory counts.",
-            "inputSchema": schema([:]),
-            "annotations": readOnly
-        ],
-        [
-            "name": "list_rooms",
-            "title": "List rooms",
-            "description": "List rooms (including the default room) with UUIDs and accessory counts.",
-            "inputSchema": schema(["home": homeProperty]),
-            "annotations": readOnly
-        ],
-        [
-            "name": "list_accessories",
-            "title": "List accessories",
-            "description": "List accessories with room, category, manufacturer, serial_number (the Home Assistant "
-                + "entity_id for HA-bridged accessories), reachability and UUID. Optional filters: exact room, "
-                + "and a case-insensitive substring `query` over name, serial_number and room.",
-            "inputSchema": schema([
-                "home": homeProperty,
-                "room": ["type": "string", "description": "Exact room name or UUID."],
-                "query": ["type": "string", "description": "Substring filter over name, serial_number and room."]
-            ]),
-            "annotations": readOnly
-        ],
-        [
-            "name": "set_accessory_room",
-            "title": "Move accessory to room",
-            "description": "Assign an accessory to a room. `accessory` must exactly match a UUID, serial_number "
-                + "(HA entity_id) or full name; `room` an exact room name or UUID. Ambiguous matches are refused.",
-            "inputSchema": schema([
-                "accessory": ["type": "string", "description": "Accessory UUID, serial_number or exact name."],
-                "room": ["type": "string", "description": "Exact room name or UUID."],
-                "home": homeProperty
-            ], required: ["accessory", "room"]),
-            "annotations": idempotentWrite
-        ],
-        [
-            "name": "rename_accessory",
-            "title": "Rename accessory",
-            "description": "Rename an accessory in Apple Home (does not change Home Assistant). `accessory` must "
-                + "exactly match a UUID, serial_number or full name.",
-            "inputSchema": schema([
-                "accessory": ["type": "string", "description": "Accessory UUID, serial_number or exact name."],
-                "new_name": ["type": "string", "description": "New name, at most 64 characters."],
-                "home": homeProperty
-            ], required: ["accessory", "new_name"]),
-            "annotations": idempotentWrite
-        ],
-        [
-            "name": "rename_room",
-            "title": "Rename room",
-            "description": "Rename a room in Apple Home. `room` must exactly match a room name or UUID.",
-            "inputSchema": schema([
-                "room": ["type": "string", "description": "Exact room name or UUID."],
-                "new_name": ["type": "string", "description": "New name, at most 64 characters."],
-                "home": homeProperty
-            ], required: ["room", "new_name"]),
-            "annotations": idempotentWrite
-        ],
-        [
-            "name": "add_room",
-            "title": "Add room",
-            "description": "Create a room in Apple Home. Returns the existing room if one with that name exists.",
-            "inputSchema": schema([
-                "name": ["type": "string", "description": "Room name, at most 64 characters."],
-                "home": homeProperty
-            ], required: ["name"]),
-            "annotations": idempotentWrite
-        ]
-    ]
 }
