@@ -28,7 +28,8 @@
    App IDs are unique across **all** teams. Once one team has registered a bundle ID (even a
    Personal Team, through a test signing), another team gets "Failed Registering Bundle
    Identifier … not available". Use a different `PRODUCT_BUNDLE_IDENTIFIER`. The fork moved from
-   `com.machadolucas.homekitmcp` to `com.machadolucas.homekit-mcp` for this reason. A new
+   `com.machadolucas.homekitmcp` to `com.machadolucas.homekit-mcp` for this reason,
+   and this fork uses `dev.freiwald.homekit-mcp`. A new
    bundle ID is a new app to macOS, so the Home permission is asked again.
 4. The Mac signed into iCloud with an Apple ID that is a member of the Home. Changing rooms and
    names needs that member to be an **admin**.
