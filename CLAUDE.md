@@ -48,7 +48,7 @@ config is `.codex/config.toml` (no secrets). Claude's tool allow-list lives in
 | `Sources/HomeKitMCPCore/` | SwiftPM core linked into the app: exact matching, zone rules, argument validation, tool catalog, HTTP parsing and `Origin`/`Host` guard. Put new rules here, not in the app target |
 | `Tests/` | Core tests (`swift test`, no HomeKit needed) |
 | `scripts/homekitctl.py` | Stdlib-only CLI over the HTTP endpoint |
-| `scripts/manage_homekit_rooms.py` | Plan/apply Apple Home rooms from Home Assistant areas (needs `hass-cli`) |
+| `scripts/manage_homekit_rooms.py` | Plan/apply Apple Home rooms and zones from a Home Assistant export (JSON); tests in `scripts/tests/` |
 | `deploy/install.sh` | Build, sign, install to `~/Applications`, (re)start the LaunchAgent |
 | `deploy/com.local.homekit-mcp.plist.template` | LaunchAgent template (`@HOME@`, `@PORT@`) |
 | `docs/` | Design and operations docs (index below) |
@@ -75,4 +75,5 @@ config is `.codex/config.toml` (no secrets). Claude's tool allow-list lives in
 
 - [docs/fork-changes.md](docs/fork-changes.md) — differences from upstream and the reasons (security, scope, protocol).
 - [docs/tools.md](docs/tools.md) — MCP tool reference, argument resolution rules, result shapes.
+- [docs/room-sync.md](docs/room-sync.md) — syncing rooms and zones from Home Assistant: export format, plan, apply, restore.
 - [docs/operations.md](docs/operations.md) — signing, install, LaunchAgent, logs, re-signing, troubleshooting, registering with Claude Code and Codex.

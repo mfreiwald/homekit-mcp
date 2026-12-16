@@ -60,15 +60,15 @@ and troubleshooting: [docs/operations.md](docs/operations.md).
 - `scripts/homekitctl.py`: standard-library CLI over the HTTP endpoint
   (`homes`, `rooms`, `accessories`, `move`, `rename-accessory`, `rename-room`, `add-room`, `zones`, `add-zone`,
   `rename-zone`, `add-room-to-zone`, `remove-room-from-zone`, `call`).
-- `scripts/manage_homekit_rooms.py`: upstream's plan/apply tool that sets Apple Home rooms from
-  Home Assistant areas, matching on the serial number (= HA entity_id). It needs `hass-cli` with
-  `HASS_SERVER` and `HASS_TOKEN`, and `homekitctl` on `PATH`. It writes CSV plans and snapshots
-  to `artifacts/`, which is gitignored. Review a plan before `--apply-plan`.
+- `scripts/manage_homekit_rooms.py`: plans and applies Apple Home rooms and zones from Home
+  Assistant areas and floors, matching on the serial number (= HA entity_id). See
+  [docs/room-sync.md](docs/room-sync.md).
 
 ## Development
 
 ```bash
 swift test                                   # SwiftPM core tests (no HomeKit needed)
+python3 -m unittest discover -s scripts/tests   # room sync tests
 xcodebuild -project HomeKitSync.xcodeproj -scheme HomeKitSync \
   -destination 'platform=macOS,variant=Mac Catalyst' CODE_SIGNING_ALLOWED=NO build   # compile check
 ```

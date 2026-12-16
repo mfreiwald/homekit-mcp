@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with live status, "Show Status Window", "Open Log" and "Restart Server". No window at launch;
   closing the status window no longer quits the app.
 
+- `manage_homekit_rooms.py` rewritten: plans missing rooms and zones, maps HA floors to zones, writes a
+  snapshot before the first change, restores by UUID, and only applies a plan file. It reads a Home
+  Assistant JSON export instead of calling `hass-cli`; direct `--apply` is gone.
+
 ### Added
 - Zone tools: `list_zones`, `add_zone`, `rename_zone`, `add_room_to_zone`, `remove_room_from_zone`,
   also in `homekitctl.py`. `list_accessories` returns `room_uuid`.

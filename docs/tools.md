@@ -46,7 +46,8 @@ There is deliberately no tool that deletes a room or a zone.
 Home Assistant's HomeKit Bridge sets each accessory's serial number to the entity_id
 (for example `climate.living_room`). So `set_accessory_room accessory=climate.living_room
 room="Living Room"` works without first looking up a UUID, and
-`scripts/manage_homekit_rooms.py` can map HA areas to Apple Home rooms.
+`scripts/manage_homekit_rooms.py` can map HA areas and floors to Apple Home rooms and zones
+([room-sync.md](room-sync.md)).
 
 Renaming in Apple Home does not rename the HA entity. Removing an entity from the bridge in HA
 removes the accessory, and its room assignment is lost; re-adding it puts it back in the

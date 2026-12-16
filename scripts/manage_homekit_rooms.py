@@ -1,386 +1,490 @@
 #!/usr/bin/env python3
+"""Plan and apply Apple Home rooms and zones from Home Assistant areas and floors.
+
+    plan --ha FILE         compare HomeKit with an HA export, write a plan (changes nothing)
+    apply --plan FILE      snapshot, then run exactly the operations of a reviewed plan
+    verify --plan FILE     check HomeKit against a plan
+    snapshot               save the current rooms, zones and accessories
+    restore --snapshot F   write a plan that returns to a snapshot; run it with `apply`
+    rename-plan --names F  write a plan that only renames accessories ({"entity_id or UUID": "name"})
+
+HA export: {"areas": [{"name", "floor"}], "entities": [{"entity_id", "name", "area"}]}
+Only `apply` writes to HomeKit. Nothing is ever deleted.
+"""
 
 import argparse
-import csv
 import json
-import os
-import subprocess
+import re
 import sys
-from dataclasses import dataclass
+import unicodedata
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Iterable, List, Tuple
+
+import homekitctl
+
+ENTITY_ID = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+")
+BRIDGE_SERIAL = "homekit.bridge"
+
+# Same rules as cleanup_name_for_homekit in Home Assistant (components/homekit/util.py).
+_HA_TRANSLATIONS = {
+    **{ord(char): "-" for char in "!$%()*+/:;<=>?@[\\]^`{|}~\x7f"},
+    **{ord(char): " " for char in '\0\n\r"_'},
+}
 
 
-DEFAULT_OUTPUT_DIR = "artifacts"
-UNKNOWN_SERIALS = {"", "Unknown", "unknown", "UNKNOWN"}
+class SyncError(Exception):
+    pass
 
 
-@dataclass
-class Accessory:
-    name: str
-    serial: str
-    room: str
-    uuid: str
+class Client:
+    def __init__(self, server: str, home: str = ""):
+        self.server = server
+        self.home = home
+
+    def call(self, tool: str, **arguments):
+        if self.home and tool != "list_homes":
+            arguments["home"] = self.home
+        try:
+            payload = homekitctl.call_tool(self.server, tool, arguments)
+        except (SystemExit, OSError) as exc:
+            raise SyncError(f"{tool}: {exc}") from exc
+        result = payload.get("result") or {}
+        if payload.get("error") or result.get("isError"):
+            text = "; ".join(item.get("text", "") for item in result.get("content", []))
+            raise SyncError(f"{tool}: {text or payload.get('error')}")
+        content = result["structuredContent"]
+        return content.get("items", content)
 
 
-@dataclass
-class PlanRow:
-    name: str
-    serial: str
-    current_room: str
-    target_room: str
-    reason: str
+# --- names -----------------------------------------------------------------
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Plan and apply HomeKit room moves using homekitctl and hass-cli."
-    )
-    parser.add_argument("--input-csv", help="Optional CSV with columns name,serial,room.")
-    parser.add_argument(
-        "--restore",
-        help="Restore from a saved snapshot CSV with columns name,serial,room. Alias for --input-csv.",
-    )
-    parser.add_argument(
-        "--apply",
-        action="store_true",
-        help="Apply planned room moves via homekitctl move.",
-    )
-    parser.add_argument(
-        "--apply-plan",
-        help="Apply an existing plan CSV with columns name,serial,current_room,target_room,reason.",
-    )
-    parser.add_argument(
-        "--output-dir",
-        default=DEFAULT_OUTPUT_DIR,
-        help=f"Directory for generated CSV files. Default: {DEFAULT_OUTPUT_DIR}",
-    )
-    parser.add_argument(
-        "--env-file",
-        default="env.source",
-        help="Optional shell-style env file with lines like export KEY=value.",
-    )
-    return parser.parse_args()
+def nfc(name: str) -> str:
+    return unicodedata.normalize("NFC", name)
 
 
-def load_env_file(path: Path) -> Dict[str, str]:
-    loaded: Dict[str, str] = {}
-    if not path.exists():
-        return loaded
-
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export "):
-            line = line[len("export ") :]
-        if "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        loaded[key.strip()] = value.strip()
-    return loaded
+def fold(name: str) -> str:
+    return nfc(name).casefold()
 
 
-def cleaned_env(env_file: str) -> Dict[str, str]:
-    env = os.environ.copy()
-    env.update(load_env_file(Path(env_file)))
-    env.pop("LC_ALL", None)
-    env["LANG"] = env.get("LANG") or "en_AU.UTF-8"
-    env["LC_CTYPE"] = env.get("LC_CTYPE") or env["LANG"]
-    return env
+def homekit_name(name: str) -> str:
+    """The name Home Assistant's bridge publishes for an entity called `name`."""
+    return name.translate(_HA_TRANSLATIONS).lstrip("-_ ")[:64].rstrip("-_ ")
 
 
-def run_json(command: List[str], env: Dict[str, str]) -> object:
-    proc = subprocess.run(command, capture_output=True, text=True, env=env)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"Command failed ({proc.returncode}): {' '.join(command)}\n{proc.stderr.strip()}"
-        )
-
-    try:
-        return json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(
-            f"Command did not return JSON: {' '.join(command)}\n{proc.stdout[:500]}"
-        ) from exc
+def by_name(items: list, kind: str) -> dict:
+    index = {}
+    for item in items:
+        if fold(item["name"]) in index:
+            raise SyncError(f"Two {kind}s are called '{item['name']}'; resolve that first.")
+        index[fold(item["name"])] = item
+    return index
 
 
-def run_text(command: List[str], env: Dict[str, str]) -> str:
-    proc = subprocess.run(command, capture_output=True, text=True, env=env)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"Command failed ({proc.returncode}): {' '.join(command)}\n{proc.stderr.strip()}"
-        )
-    return proc.stdout
+# --- state -----------------------------------------------------------------
 
 
-def get_homekit_accessories(env: Dict[str, str]) -> List[Accessory]:
-    payload = run_json(["homekitctl", "--json", "accessories"], env)
-    items = payload["result"]["structuredContent"]["items"]
-    return [
-        Accessory(
-            name=item.get("name", ""),
-            serial=item.get("serial_number", "") or "",
-            room=item.get("room", "") or "",
-            uuid=item.get("uuid", "") or "",
-        )
-        for item in items
-    ]
-
-
-def get_homekit_rooms(env: Dict[str, str]) -> List[str]:
-    payload = run_json(["homekitctl", "--json", "rooms"], env)
-    items = payload["result"]["structuredContent"]["items"]
-    return sorted(item.get("name", "") for item in items if item.get("name"))
-
-
-def get_ha_registry(kind: str, env: Dict[str, str]) -> List[dict]:
-    payload = run_json(["hass-cli", "-o", "json", "raw", "ws", kind], env)
-    if isinstance(payload, dict) and isinstance(payload.get("result"), list):
-        return payload["result"]
-    raise RuntimeError(f"Unexpected hass-cli output for {kind}")
-
-
-def load_ha_entity_data(env: Dict[str, str]) -> Tuple[set[str], Dict[str, str]]:
-    entity_registry = get_ha_registry("config/entity_registry/list", env)
-    device_registry = get_ha_registry("config/device_registry/list", env)
-    area_registry = get_ha_registry("config/area_registry/list", env)
-
-    area_by_id = {item["area_id"]: item["name"] for item in area_registry if item.get("area_id")}
-    device_area_by_id = {
-        item["id"]: area_by_id.get(item.get("area_id"), "")
-        for item in device_registry
-        if item.get("id")
+def read_state(client) -> dict:
+    homes = client.call("list_homes")
+    if len(homes) != 1:
+        raise SyncError(f"Expected exactly one home, found {len(homes)}.")
+    return {
+        "home": {"name": homes[0]["name"], "uuid": homes[0]["uuid"]},
+        "rooms": [
+            {"uuid": room["uuid"], "name": room["name"], "default_room": room["default_room"]}
+            for room in client.call("list_rooms")
+        ],
+        "zones": [
+            {"uuid": zone["uuid"], "name": zone["name"], "rooms": zone["rooms"]}
+            for zone in client.call("list_zones")
+        ],
+        "accessories": [
+            {
+                "uuid": item["uuid"],
+                "name": item["name"],
+                "serial": item["serial_number"],
+                "room": item["room"],
+                "room_uuid": item["room_uuid"],
+            }
+            for item in client.call("list_accessories")
+        ],
     }
 
-    entity_ids: set[str] = set()
-    room_by_entity: Dict[str, str] = {}
-    for entity in entity_registry:
-        entity_id = entity.get("entity_id")
-        if not entity_id:
-            continue
-        entity_ids.add(entity_id)
 
-        area_name = area_by_id.get(entity.get("area_id"), "")
-        if not area_name:
-            area_name = device_area_by_id.get(entity.get("device_id"), "")
-        if area_name:
-            room_by_entity[entity_id] = area_name
-    return entity_ids, room_by_entity
+def zones_of(state: dict, room_uuid: str) -> list:
+    return [zone["name"] for zone in state["zones"] if any(r["uuid"] == room_uuid for r in zone["rooms"])]
 
 
-def is_known_serial(serial: str) -> bool:
-    return serial not in UNKNOWN_SERIALS
+# --- planning --------------------------------------------------------------
 
 
-def load_csv_rows(path: Path) -> List[dict]:
-    with path.open(newline="", encoding="utf-8") as handle:
-        rows = list(csv.DictReader(handle))
-    required = {"name", "serial", "room"}
-    if not rows:
-        return []
-    missing = required - set(rows[0].keys())
-    if missing:
-        raise RuntimeError(f"CSV {path} is missing columns: {', '.join(sorted(missing))}")
-    return rows
+def new_plan(kind: str, state: dict) -> dict:
+    return {
+        "kind": kind,
+        "home": state["home"],
+        "ops": [],
+        "zone_conflicts": [],
+        "name_diffs": [],
+        "untouched": [],
+        "extra_rooms": [],
+        "extra_zones": [],
+        "missing": [],
+    }
 
 
-def load_plan_rows(path: Path) -> List[PlanRow]:
-    with path.open(newline="", encoding="utf-8") as handle:
-        rows = list(csv.DictReader(handle))
-
-    required = {"name", "serial", "current_room", "target_room", "reason"}
-    if not rows:
-        return []
-    missing = required - set(rows[0].keys())
-    if missing:
-        raise RuntimeError(f"Plan CSV {path} is missing columns: {', '.join(sorted(missing))}")
-
-    return [
-        PlanRow(
-            name=row.get("name", "") or "",
-            serial=row.get("serial", "") or "",
-            current_room=row.get("current_room", "") or "",
-            target_room=row.get("target_room", "") or "",
-            reason=row.get("reason", "") or "",
-        )
-        for row in rows
-    ]
+def move_op(accessory: dict, room_name: str, room_uuid) -> dict:
+    return {
+        "op": "move",
+        "uuid": accessory["uuid"],
+        "name": accessory["name"],
+        "serial": accessory["serial"],
+        "from": accessory["room"],
+        "from_uuid": accessory["room_uuid"],
+        "to": room_name,
+        "to_uuid": room_uuid,
+    }
 
 
-def key_for_row(name: str, serial: str) -> Tuple[str, str]:
-    if is_known_serial(serial):
-        return ("serial", serial)
-    return ("name", name)
+def untouched_reason(serial: str, entities: dict) -> str:
+    if serial == BRIDGE_SERIAL:
+        return "bridge"
+    if serial in entities:
+        return "" if entities[serial]["area"] else "no_area"
+    if not serial:
+        return "no_serial"
+    return "stale_entity" if ENTITY_ID.fullmatch(serial) else "native"
 
 
-def build_loaded_room_map(rows: Iterable[dict]) -> Dict[Tuple[str, str], str]:
-    loaded: Dict[Tuple[str, str], str] = {}
-    for row in rows:
-        loaded[key_for_row(row.get("name", ""), row.get("serial", ""))] = row.get("room", "") or ""
-    return loaded
+def build_plan(state: dict, ha: dict) -> dict:
+    plan = new_plan("sync", state)
+    areas = by_name(ha["areas"], "HA area")
+    entities = {entity["entity_id"]: entity for entity in ha["entities"]}
+    for entity in ha["entities"]:
+        if entity["area"] and fold(entity["area"]) not in areas:
+            raise SyncError(f"{entity['entity_id']} is in area '{entity['area']}', which the export does not list.")
 
+    rooms = by_name(state["rooms"], "room")
+    zones = by_name(state["zones"], "zone")
+    floors = list(dict.fromkeys(area["floor"] for area in ha["areas"] if area["floor"]))
 
-def merge_reason(existing: str, new_reason: str) -> str:
-    parts = [part for part in existing.split(";") if part]
-    if new_reason not in parts:
-        parts.append(new_reason)
-    return ";".join(parts)
+    def diff(kind, item, wanted):
+        if nfc(item["name"]) != nfc(wanted):
+            plan["name_diffs"].append({"kind": kind, "uuid": item["uuid"], "homekit": item["name"], "ha": wanted})
 
-
-def build_plan(
-    accessories: List[Accessory],
-    loaded_room_map: Dict[Tuple[str, str], str],
-    ha_entity_ids: set[str],
-    ha_room_map: Dict[str, str],
-    valid_rooms: set[str],
-) -> List[PlanRow]:
-    plan: List[PlanRow] = []
-
-    for accessory in accessories:
-        key = key_for_row(accessory.name, accessory.serial)
-        target_room = ""
-        reason = ""
-
-        loaded_room = loaded_room_map.get(key, "")
-        if loaded_room:
-            target_room = loaded_room
-            reason = merge_reason(reason, "loaded-csv")
-
-        if is_known_serial(accessory.serial):
-            ha_room = ha_room_map.get(accessory.serial, "")
-            in_homeassistant = accessory.serial in ha_entity_ids
-            if ha_room and ha_room in valid_rooms and not target_room:
-                target_room = ha_room
-                reason = merge_reason(reason, "homeassistant-room")
-            elif ha_room and ha_room in valid_rooms:
-                reason = merge_reason(reason, "homeassistant-room")
-            elif ha_room:
-                reason = merge_reason(reason, "homeassistant-room-no-homekit-match")
-            elif in_homeassistant:
-                reason = merge_reason(reason, "homeassistant-no-room")
-            else:
-                reason = merge_reason(reason, "not-homeassistant")
+    for area in ha["areas"]:
+        room = rooms.get(fold(area["name"]))
+        if room and room["default_room"]:
+            raise SyncError(f"HA area '{area['name']}' has the name of the HomeKit default room.")
+        if room:
+            diff("room", room, area["name"])
         else:
-            reason = merge_reason(reason, "not-homeassistant")
+            plan["ops"].append({"op": "add_room", "name": area["name"]})
 
-        plan.append(
-            PlanRow(
-                name=accessory.name,
-                serial=accessory.serial,
-                current_room=accessory.room,
-                target_room=target_room,
-                reason=reason,
-            )
-        )
+    for floor in floors:
+        zone = zones.get(fold(floor))
+        if zone:
+            diff("zone", zone, floor)
+        else:
+            plan["ops"].append({"op": "add_zone", "name": floor})
 
+    for area in ha["areas"]:
+        if not area["floor"]:
+            continue
+        room, zone = rooms.get(fold(area["name"])), zones.get(fold(area["floor"]))
+        current = zones_of(state, room["uuid"]) if room else []
+        others = [name for name in current if fold(name) != fold(area["floor"])]
+        if others:
+            plan["zone_conflicts"].append({"room": area["name"], "wanted": area["floor"], "current": others})
+        elif not current:
+            plan["ops"].append({
+                "op": "add_room_to_zone",
+                "room": area["name"],
+                "room_uuid": room and room["uuid"],
+                "zone": area["floor"],
+                "zone_uuid": zone and zone["uuid"],
+                "zones_before": [],
+            })
+
+    for accessory in state["accessories"]:
+        reason = untouched_reason(accessory["serial"], entities)
+        if accessory["serial"] in entities:
+            diff("accessory", accessory, homekit_name(entities[accessory["serial"]]["name"]))
+        if reason:
+            plan["untouched"].append({**accessory, "reason": reason})
+            continue
+        target = entities[accessory["serial"]]["area"]
+        if fold(accessory["room"]) != fold(target):
+            room = rooms.get(fold(target))
+            plan["ops"].append(move_op(accessory, target, room and room["uuid"]))
+
+    plan["extra_rooms"] = [r["name"] for r in state["rooms"] if not r["default_room"] and fold(r["name"]) not in areas]
+    plan["extra_zones"] = [z["name"] for z in state["zones"] if fold(z["name"]) not in {fold(f) for f in floors}]
     return plan
 
 
-def timestamp() -> str:
-    return datetime.now().strftime("%Y%m%d-%H%M%S")
+def rename_op(kind: str, item: dict, new_name: str) -> dict:
+    return {"op": f"rename_{kind}", "uuid": item["uuid"], "from": item["name"], "to": new_name}
 
 
-def write_plan_csv(path: Path, rows: List[PlanRow]) -> None:
-    with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(
-            handle,
-            fieldnames=["name", "serial", "current_room", "target_room", "reason"],
+def build_restore_plan(state: dict, snapshot: dict) -> dict:
+    """Return to `snapshot`, matching on UUIDs. Rooms and zones created since then stay and are reported."""
+    plan = new_plan("restore", state)
+    if state["home"]["uuid"] != snapshot["home"]["uuid"]:
+        raise SyncError("The snapshot belongs to another home.")
+    current = {kind: {item["uuid"]: item for item in state[kind]} for kind in ("rooms", "zones", "accessories")}
+    saved = {kind: {item["uuid"]: item for item in snapshot[kind]} for kind in current}
+
+    for kind, label in (("rooms", "room"), ("zones", "zone"), ("accessories", "accessory")):
+        for uuid, item in saved[kind].items():
+            if uuid not in current[kind]:
+                plan["missing"].append(f"{label} '{item['name']}' [{uuid}]")
+            elif current[kind][uuid]["name"] != item["name"] and not item.get("default_room"):
+                plan["ops"].append(rename_op(label, current[kind][uuid], item["name"]))
+
+    for uuid, zone in current["zones"].items():
+        members = {room["uuid"]: room["name"] for room in zone["rooms"]}
+        wanted = {room["uuid"]: room["name"] for room in saved["zones"].get(uuid, {"rooms": []})["rooms"]}
+        base = {"zone": zone["name"], "zone_uuid": uuid}
+        for room_uuid in wanted.keys() - members.keys() & current["rooms"].keys():
+            plan["ops"].append({
+                "op": "add_room_to_zone", "room": wanted[room_uuid], "room_uuid": room_uuid, **base,
+                "zones_before": zones_of(state, room_uuid),
+            })
+        # Rooms created after the snapshot keep their zone; they did not exist to be restored.
+        for room_uuid in (members.keys() - wanted.keys()) & saved["rooms"].keys():
+            plan["ops"].append({
+                "op": "remove_room_from_zone", "room": members[room_uuid], "room_uuid": room_uuid, **base,
+            })
+
+    for uuid, item in saved["accessories"].items():
+        now = current["accessories"].get(uuid)
+        if now and now["room_uuid"] != item["room_uuid"] and item["room_uuid"] in current["rooms"]:
+            plan["ops"].append(move_op(now, item["room"], item["room_uuid"]))
+
+    plan["extra_rooms"] = [r["name"] for uuid, r in current["rooms"].items() if uuid not in saved["rooms"]]
+    plan["extra_zones"] = [z["name"] for uuid, z in current["zones"].items() if uuid not in saved["zones"]]
+    return plan
+
+
+def build_rename_plan(state: dict, names: dict) -> dict:
+    plan = new_plan("rename", state)
+    for key, new_name in names.items():
+        matches = [a for a in state["accessories"] if key in (a["serial"], a["uuid"])]
+        if len(matches) != 1:
+            raise SyncError(f"'{key}' matches {len(matches)} accessories; expected exactly one.")
+        if matches[0]["name"] != new_name:
+            plan["ops"].append(rename_op("accessory", matches[0], new_name))
+    return plan
+
+
+# --- applying --------------------------------------------------------------
+
+
+def lookup(state: dict, kind: str, uuid, name: str) -> str:
+    """UUID from the plan, or of the item created under `name` since the plan was made."""
+    if uuid:
+        return uuid if any(item["uuid"] == uuid for item in state[kind]) else ""
+    item = by_name(state[kind], kind[:-1]).get(fold(name))
+    return item["uuid"] if item else ""
+
+
+def is_done(state: dict, op: dict) -> bool:
+    kind = op["op"]
+    if kind in ("add_room", "add_zone"):
+        return bool(lookup(state, kind[4:] + "s", None, op["name"]))
+    if kind in ("add_room_to_zone", "remove_room_from_zone"):
+        room = lookup(state, "rooms", op["room_uuid"], op["room"])
+        zone_uuid = lookup(state, "zones", op["zone_uuid"], op["zone"])
+        members = [r["uuid"] for z in state["zones"] if z["uuid"] == zone_uuid for r in z["rooms"]]
+        return (room in members) == (kind == "add_room_to_zone")
+    if kind == "move":
+        target = lookup(state, "rooms", op["to_uuid"], op["to"])
+        return any(a["uuid"] == op["uuid"] and a["room_uuid"] == target for a in state["accessories"])
+    items = state[{"rename_room": "rooms", "rename_zone": "zones", "rename_accessory": "accessories"}[kind]]
+    return any(item["uuid"] == op["uuid"] and item["name"] == op["to"] for item in items)
+
+
+def stale_reason(state: dict, op: dict, plan: dict) -> str:
+    """Why `op` no longer fits the current state, or an empty string."""
+    if is_done(state, op):
+        return ""
+    kind = op["op"]
+    if kind == "move":
+        item = next((a for a in state["accessories"] if a["uuid"] == op["uuid"]), None)
+        if not item:
+            return "accessory is gone"
+        if item["serial"] != op["serial"]:
+            return f"serial number is now '{item['serial']}'"
+        if item["room_uuid"] != op["from_uuid"]:
+            return f"accessory is now in '{item['room']}'"
+        if op["to_uuid"] and not lookup(state, "rooms", op["to_uuid"], op["to"]):
+            return "target room is gone"
+    elif kind in ("add_room_to_zone", "remove_room_from_zone"):
+        for items, uuid in (("rooms", op["room_uuid"]), ("zones", op["zone_uuid"])):
+            if uuid and not lookup(state, items, uuid, ""):
+                return f"{items[:-1]} is gone"
+        if kind == "add_room_to_zone":
+            room = lookup(state, "rooms", op["room_uuid"], op["room"])
+            planned = [o["zone"] for o in plan["ops"] if o["op"] == kind and o["room"] == op["room"]]
+            allowed = {fold(name) for name in op["zones_before"] + planned}
+            others = [name for name in zones_of(state, room) if fold(name) not in allowed]
+            if others:
+                return f"room is now in zone '{others[0]}'"
+    elif kind.startswith("rename_"):
+        items = state[{"room": "rooms", "zone": "zones", "accessory": "accessories"}[kind[7:]]]
+        item = next((i for i in items if i["uuid"] == op["uuid"]), None)
+        if not item or item["name"] != op["from"]:
+            return f"name is now '{item['name']}'" if item else "item is gone"
+    return ""
+
+
+def describe(op: dict) -> str:
+    kind = op["op"]
+    if kind in ("add_room", "add_zone"):
+        return f"{kind} '{op['name']}'"
+    if kind == "add_room_to_zone":
+        return f"zone '{op['zone']}' += room '{op['room']}'"
+    if kind == "remove_room_from_zone":
+        return f"zone '{op['zone']}' -= room '{op['room']}'"
+    if kind == "move":
+        return f"move {op['serial'] or op['uuid']} ('{op['name']}'): {op['from']} -> {op['to']}"
+    return f"{kind} [{op['uuid']}]: '{op['from']}' -> '{op['to']}'"
+
+
+def write_json(directory: Path, kind: str, data: dict) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"homekit-{kind}-{datetime.now():%Y%m%d-%H%M%S-%f}.json"
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return path
+
+
+def run_op(client, state: dict, op: dict) -> None:
+    kind = op["op"]
+    if kind in ("add_room", "add_zone"):
+        client.call(kind, name=op["name"])
+    elif kind in ("add_room_to_zone", "remove_room_from_zone"):
+        client.call(
+            kind,
+            room=lookup(state, "rooms", op["room_uuid"], op["room"]),
+            zone=lookup(state, "zones", op["zone_uuid"], op["zone"]),
         )
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(
-                {
-                    "name": row.name,
-                    "serial": row.serial,
-                    "current_room": row.current_room,
-                    "target_room": row.target_room,
-                    "reason": row.reason,
-                }
-            )
+    elif kind == "move":
+        client.call(
+            "set_accessory_room", accessory=op["uuid"], room=lookup(state, "rooms", op["to_uuid"], op["to"])
+        )
+    else:
+        client.call(kind, **{kind[7:]: op["uuid"]}, new_name=op["to"])
 
 
-def write_snapshot_csv(path: Path, accessories: List[Accessory]) -> None:
-    with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=["name", "serial", "room"])
-        writer.writeheader()
-        for item in accessories:
-            writer.writerow({"name": item.name, "serial": item.serial, "room": item.room})
+def apply_plan(client, plan: dict, output_dir: Path) -> None:
+    state = read_state(client)
+    if state["home"]["uuid"] != plan["home"]["uuid"]:
+        raise SyncError("The plan belongs to another home.")
+    stale = [f"{describe(op)}: {reason}" for op in plan["ops"] if (reason := stale_reason(state, op, plan))]
+    if stale:
+        raise SyncError("The plan is out of date, nothing was written:\n  " + "\n  ".join(stale))
+
+    print(f"Snapshot before writing: {write_json(output_dir, 'snapshot', state)}")
+    total = len(plan["ops"])
+    created = False
+    for number, op in enumerate(plan["ops"], 1):
+        creates = op["op"] in ("add_room", "add_zone")
+        if created and not creates:
+            state = read_state(client)  # UUIDs of the rooms and zones just created
+            created = False
+        try:
+            run_op(client, state, op)
+        except SyncError as exc:
+            raise SyncError(f"Stopped at {number}/{total}, {number - 1} done. {describe(op)}\n  {exc}") from exc
+        created = created or creates
+        print(f"[{number}/{total}] {describe(op)}")
 
 
-def apply_moves(rows: List[PlanRow], valid_rooms: set[str], env: Dict[str, str]) -> int:
-    moves = 0
-    for row in rows:
-        if not row.target_room or row.current_room == row.target_room:
-            continue
-        if row.target_room not in valid_rooms:
-            print(
-                f"Skipping '{row.name}': target room '{row.target_room}' does not exist in HomeKit",
-                file=sys.stderr,
-            )
-            continue
+def verify(state: dict, plan: dict) -> list:
+    return [describe(op) for op in plan["ops"] if not is_done(state, op)]
 
-        # Address by serial (the HA entity_id) when known; names are only unique by convention.
-        target = row.serial if is_known_serial(row.serial) else row.name
-        run_text(["homekitctl", "move", target, row.target_room], env)
-        moves += 1
-    return moves
+
+# --- command line ----------------------------------------------------------
+
+
+def print_plan(plan: dict) -> None:
+    def section(title, lines):
+        if lines:
+            print(f"\n{title} ({len(lines)})")
+            for line in lines:
+                print(f"  {line}")
+
+    for kind in dict.fromkeys(op["op"] for op in plan["ops"]):
+        section(kind, [describe(op) for op in plan["ops"] if op["op"] == kind])
+    section("Report only: room already in another zone",
+            [f"{c['room']}: wanted {c['wanted']}, is in {', '.join(c['current'])}" for c in plan["zone_conflicts"]])
+    section("Report only: names differ",
+            [f"{d['kind']} '{d['homekit']}' (HA: '{d['ha']}') [{d['uuid']}]" for d in plan["name_diffs"]])
+    for reason in dict.fromkeys(item["reason"] for item in plan["untouched"]):
+        section(f"Not touched: {reason}",
+                [f"{item['name']} | {item['serial'] or '-'} | {item['room']}"
+                 for item in plan["untouched"] if item["reason"] == reason])
+    section("Not touched: room unknown to the source", plan["extra_rooms"])
+    section("Not touched: zone unknown to the source", plan["extra_zones"])
+    section("Gone, cannot be restored", plan["missing"])
+    print(f"\n{len(plan['ops'])} operations planned.")
+
+
+def load(path: str) -> dict:
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SyncError(f"Cannot read {path}: {exc}") from exc
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--server", default=homekitctl.DEFAULT_SERVER)
+    parser.add_argument("--output-dir", type=Path, default=Path(__file__).resolve().parents[1] / "artifacts")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("plan").add_argument("--ha", required=True)
+    commands.add_parser("apply").add_argument("--plan", required=True)
+    commands.add_parser("verify").add_argument("--plan", required=True)
+    commands.add_parser("snapshot")
+    commands.add_parser("restore").add_argument("--snapshot", required=True)
+    commands.add_parser("rename-plan").add_argument("--names", required=True)
+    return parser.parse_args()
+
+
+def run(args: argparse.Namespace) -> int:
+    client = Client(args.server)
+    if args.command == "apply":
+        plan = load(args.plan)
+        apply_plan(client, plan, args.output_dir)
+        open_ops = verify(read_state(client), plan)
+        print("Verified: HomeKit matches the plan." if not open_ops else "NOT in HomeKit:\n  " + "\n  ".join(open_ops))
+        return 1 if open_ops else 0
+
+    state = read_state(client)
+    if args.command == "verify":
+        open_ops = verify(state, load(args.plan))
+        print("\n".join(open_ops) or "HomeKit matches the plan.")
+        return 1 if open_ops else 0
+    if args.command == "snapshot":
+        print(write_json(args.output_dir, "snapshot", state))
+        return 0
+
+    if args.command == "plan":
+        plan = build_plan(state, load(args.ha))
+    elif args.command == "restore":
+        plan = build_restore_plan(state, load(args.snapshot))
+    else:
+        plan = build_rename_plan(state, load(args.names))
+    print_plan(plan)
+    print(f"Plan written, nothing changed: {write_json(args.output_dir, 'plan', plan)}")
+    return 0
 
 
 def main() -> int:
     try:
-        args = parse_args()
-        env = cleaned_env(args.env_file)
-
-        output_dir = Path(args.output_dir)
-        output_dir.mkdir(parents=True, exist_ok=True)
-
-        stamp = timestamp()
-        rooms = set(get_homekit_rooms(env))
-
-        if args.apply_plan:
-            plan_path = Path(args.apply_plan)
-            plan = load_plan_rows(plan_path)
-            move_candidates = [row for row in plan if row.target_room]
-            print(f"Loaded plan CSV: {plan_path}")
-            print(f"Rows in plan: {len(plan)}")
-            print(f"Planned moves: {len(move_candidates)}")
-            moves = apply_moves(plan, rooms, env)
-        else:
-            input_csv = args.restore or args.input_csv
-            loaded_rows = load_csv_rows(Path(input_csv)) if input_csv else []
-            accessories = get_homekit_accessories(env)
-
-            loaded_room_map = build_loaded_room_map(loaded_rows)
-            ha_entity_ids, ha_room_map = load_ha_entity_data(env)
-            plan = build_plan(accessories, loaded_room_map, ha_entity_ids, ha_room_map, rooms)
-            plan = [row for row in plan if row.current_room != row.target_room]
-
-            plan_path = output_dir / f"homekit-plan-{stamp}.csv"
-            write_plan_csv(plan_path, plan)
-
-            move_candidates = [row for row in plan if row.target_room]
-
-            print(f"Wrote plan CSV: {plan_path}")
-            print(f"Accessories scanned: {len(accessories)}")
-            print(f"Planned moves: {len(move_candidates)}")
-
-            if not args.apply:
-                print("Dry run only. Re-run with --apply to move accessories.")
-                return 0
-
-            moves = apply_moves(plan, rooms, env)
-
-        final_accessories = get_homekit_accessories(env)
-        snapshot_path = output_dir / f"homekit-snapshot-{stamp}.csv"
-        write_snapshot_csv(snapshot_path, final_accessories)
-
-        print(f"Moves applied: {moves}")
-        print(f"Wrote snapshot CSV: {snapshot_path}")
-        return 0
-    except RuntimeError as exc:
-        print(str(exc), file=sys.stderr)
+        return run(parse_args())
+    except SyncError as exc:
+        print(exc, file=sys.stderr)
         return 1
 
 

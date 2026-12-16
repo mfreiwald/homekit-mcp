@@ -18,6 +18,7 @@ test:
 test-ci:
 	@echo "Running CI tests with Swift Package Manager..."
 	swift test
+	python3 -m unittest discover -s scripts/tests
 
 # Run the lightweight CLI against the local HTTP server
 cli:
