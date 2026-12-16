@@ -117,7 +117,7 @@ the week. A paid Apple Developer Program team gives profiles valid for a year.
 | `authorization: not_determined` | Permission dialog waiting on the console |
 | `authorization: denied` | Re-enable in System Settings → Privacy & Security → Home, then restart the agent |
 | `serial_number` empty everywhere | Check the log line `Serial numbers: N of M`. The value is read explicitly after homes load; `HMCharacteristic.value` alone stays nil on macOS 27 |
-| `serial_number` empty for a few accessories | The log names the HomeKit error. Code 80 (no background access) and 74 (read failed) were seen for bridged sensors; bringing the app to the front and retrying did not help. Such accessories can only be addressed by UUID |
+| `serial_number` empty for a few accessories | The log names the HomeKit error (code 80 or 74). Seen for bridged entities that are `unavailable` in Home Assistant: the bridge answers no reads for them. Bring them back in HA and restart the app |
 | `status: starting` for more than a minute | HomeKit daemon has not delivered homes; check iCloud sign-in and Home membership |
 | Write returns "did not answer within 10 s" | `homed` busy or the Home hub unreachable. Re-read the state before retrying; the change may still land |
 | Build fails on signing | Apple ID missing in Xcode → Accounts, or team lacks the HomeKit capability |
