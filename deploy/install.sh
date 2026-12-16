@@ -13,6 +13,10 @@
 # adds -allowProvisioningUpdates, which only works where xcodebuild can use the
 # Xcode account (on macserver it fails with "No Account for Team").
 #
+# Automatic signing only accepts profiles that Xcode made. For a profile created
+# elsewhere (for example with the App Store Connect API), set HOMEKIT_MCP_PROFILE
+# to its name in the same env file; the app is then signed manually with it.
+#
 # On the macserver host, heavy jobs go through ~/claude/scripts/heavy-job.sh
 # when it exists (exit 75 = refused for lack of headroom; do not retry blindly).
 set -euo pipefail
@@ -23,7 +27,11 @@ PORT="${HOMEKIT_MCP_PORT:-3040}"
 LABEL="com.local.homekit-mcp"
 APP_DEST="$HOME/Applications/HomeKitMCP.app"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+if [[ -z "${DEVELOPER_DIR:-}" ]]; then
+    DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+    [[ -d "$DEVELOPER_DIR" ]] || DEVELOPER_DIR="$(xcode-select -p)"
+fi
+export DEVELOPER_DIR
 
 if [[ -d /Volumes/SSD-Cache/dev ]]; then
     DERIVED="${DERIVED_DATA:-/Volumes/SSD-Cache/dev/homekit-mcp-dd}"
@@ -46,6 +54,9 @@ build() {
     [[ -x "$HOME/claude/scripts/heavy-job.sh" ]] && runner=("$HOME/claude/scripts/heavy-job.sh")
     local provisioning=()
     [[ "${ALLOW_PROVISIONING_UPDATES:-0}" == "1" ]] && provisioning=(-allowProvisioningUpdates)
+    local signing=(CODE_SIGN_STYLE=Automatic)
+    [[ -n "${HOMEKIT_MCP_PROFILE:-}" ]] && signing=(
+        CODE_SIGN_STYLE=Manual "CODE_SIGN_IDENTITY=Apple Development" "HOMEKIT_MCP_PROFILE=$HOMEKIT_MCP_PROFILE")
     ${runner[@]+"${runner[@]}"} xcodebuild \
         -project "$REPO/HomeKitSync.xcodeproj" \
         -scheme HomeKitSync \
@@ -54,7 +65,7 @@ build() {
         -derivedDataPath "$DERIVED" \
         ${provisioning[@]+"${provisioning[@]}"} \
         DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" \
-        CODE_SIGN_STYLE=Automatic \
+        "${signing[@]}" \
         build
 }
 

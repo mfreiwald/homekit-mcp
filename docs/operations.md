@@ -31,6 +31,10 @@
    `com.machadolucas.homekitmcp` to `com.machadolucas.homekit-mcp` for this reason,
    and this fork uses `dev.freiwald.homekit-mcp`. A new
    bundle ID is a new app to macOS, so the Home permission is asked again.
+   **Without the Xcode GUI:** create the App ID with the HomeKit capability and a *Mac Catalyst App
+   Development* profile in the developer portal or through the App Store Connect API, install it into
+   the folder above, and add `HOMEKIT_MCP_PROFILE='<profile name>'` to the env file. `install.sh` then
+   signs manually, because automatic signing ignores profiles that Xcode did not create.
 4. The Mac signed into iCloud with an Apple ID that is a member of the Home. Changing rooms and
    names needs that member to be an **admin**.
 5. A logged-in GUI session. HomeKit is only available to an app in the user's session, so this is

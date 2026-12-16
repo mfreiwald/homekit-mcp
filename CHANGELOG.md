@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Assistant JSON export instead of calling `hass-cli`; direct `--apply` is gone.
 
 ### Added
+- `deploy/install.sh` can sign with a named provisioning profile (`HOMEKIT_MCP_PROFILE`) and finds the
+  Xcode chosen by `xcode-select` when there is no `/Applications/Xcode.app`.
 - Zone tools: `list_zones`, `add_zone`, `rename_zone`, `add_room_to_zone`, `remove_room_from_zone`,
   also in `homekitctl.py`. `list_accessories` returns `room_uuid`.
 - `HomeKitMCPCore` is linked into the app and now holds matching, validation, tool catalog and the HTTP guard.
